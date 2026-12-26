@@ -1,4 +1,3 @@
-
 name: Deploy Rohit's Arena
 
 on:
@@ -35,31 +34,43 @@ jobs:
           unzip -t Game.zip
           unzip -Z1 Game.zip | grep -qx 'package.json'
           unzip -Z1 Game.zip | grep -qx 'vite.config.ts'
-          echo "Source ZIP verified"
+          echo "Source ZIP verification PASS"
 
-      - name: Setup Node
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '22.24.0'
-          cache: ''
 
       - name: Extract Source Project
         run: |
           set -euo pipefail
+          rm -rf app
           mkdir -p app
           unzip -q Game.zip -d app
           test -f app/package.json
           test -f app/vite.config.ts
 
+      - name: Check Build Configuration
+        working-directory: app
+        run: |
+          node --version
+          npm --version
+          node -e "const p=require('./package.json'); console.log('Build script:',p.scripts?.['build:portal']); if(!p.scripts?.['build:portal']) process.exit(1)"
+
       - name: Install Dependencies
         working-directory: app
-        run: npm install
+        run: |
+          set -euo pipefail
+          npm pkg set 'devDependencies.esbuild=^0.27.0'
+          npm install --no-audit --no-fund
 
       - name: Build Production Portal
         working-directory: app
-        run: npm run build:portal
+        run: |
+          set -euo pipefail
+          npm run build:portal
 
-      - name: Validate Production Assets
+      - name: Validate Production Build
         run: |
           set -euo pipefail
           test -f app/dist-portal/index.html
@@ -79,35 +90,43 @@ jobs:
 
               def handle_starttag(self, tag, attrs):
                   a = dict(attrs)
+
                   if tag == "script" and a.get("src"):
                       self.refs.append(a["src"])
-                  if tag == "link" and "stylesheet" in a.get("rel", "").lower().split():
-                      self.refs.append(a["href"])
+
+                  if tag == "link":
+                      rel = a.get("rel", "").lower().split()
+                      if "stylesheet" in rel and a.get("href"):
+                          self.refs.append(a["href"])
+
+          html = (root / "index.html").read_text(encoding="utf-8")
+
+          if "/src/main.tsx" in html or "/@vite/client" in html:
+              raise SystemExit("FAIL: Development entry detected")
 
           parser = Parser()
-          parser.feed((root / "index.html").read_text())
+          parser.feed(html)
 
           if not parser.refs:
-              raise SystemExit("FAIL: No production assets found")
+              raise SystemExit("FAIL: No JS/CSS production assets found")
 
           for ref in parser.refs:
               parts = urlsplit(ref)
+
               if parts.scheme or parts.netloc:
                   continue
 
               path = unquote(parts.path)
+
               if path.startswith("/"):
                   raise SystemExit(f"FAIL: Root absolute path: {ref}")
 
               target = (root / path).resolve()
+
               if not target.is_relative_to(root) or not target.is_file():
                   raise SystemExit(f"FAIL: Missing asset: {ref}")
 
               print("PASS:", ref)
-
-          html = (root / "index.html").read_text()
-          if "/src/main.tsx" in html or "/@vite/client" in html:
-              raise SystemExit("FAIL: Development entry detected")
 
           print("Production asset validation PASS")
           PY
@@ -117,6 +136,11 @@ jobs:
 
       - name: Create nojekyll
         run: touch app/dist-portal/.nojekyll
+
+      - name: Print Build Information
+        run: |
+          echo "Production files:"
+          find app/dist-portal -type f -printf '%P %s bytes\n' | sort
 
       - name: Upload Pages Artifact
         uses: actions/upload-pages-artifact@v3
