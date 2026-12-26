@@ -1,3 +1,4 @@
+
 name: Deploy Rohit's Arena
 
 on:
@@ -27,58 +28,71 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify Game ZIP
+      - name: Verify Source ZIP
         run: |
           set -euo pipefail
           test -f Game.zip
           unzip -t Game.zip
-          unzip -Z1 Game.zip > zip-files.txt
-          grep -qx 'index.html' zip-files.txt
-          echo "ZIP verification passed"
+          unzip -Z1 Game.zip | grep -qx 'package.json'
+          unzip -Z1 Game.zip | grep -qx 'vite.config.ts'
+          echo "Source ZIP verified"
 
-      - name: Extract Game ZIP
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22.24.0'
+          cache: ''
+
+      - name: Extract Source Project
         run: |
           set -euo pipefail
-          rm -rf site
-          mkdir -p site
-          unzip -q Game.zip -d site
-          test -f site/index.html
-          find site -type f -print | sort
+          mkdir -p app
+          unzip -q Game.zip -d app
+          test -f app/package.json
+          test -f app/vite.config.ts
 
-      - name: Validate JavaScript and CSS
+      - name: Install Dependencies
+        working-directory: app
+        run: npm install
+
+      - name: Build Production Portal
+        working-directory: app
+        run: npm run build:portal
+
+      - name: Validate Production Assets
         run: |
           set -euo pipefail
+          test -f app/dist-portal/index.html
+          test -d app/dist-portal/assets
+
           python3 - <<'PY'
-          from html.parser import HTMLParser
           from pathlib import Path
+          from html.parser import HTMLParser
           from urllib.parse import urlsplit, unquote
 
-          root = Path("site").resolve()
+          root = Path("app/dist-portal").resolve()
 
           class Parser(HTMLParser):
               def __init__(self):
                   super().__init__()
-                  self.scripts = []
-                  self.styles = []
+                  self.refs = []
 
               def handle_starttag(self, tag, attrs):
                   a = dict(attrs)
                   if tag == "script" and a.get("src"):
-                      self.scripts.append(a["src"])
+                      self.refs.append(a["src"])
                   if tag == "link" and "stylesheet" in a.get("rel", "").lower().split():
-                      self.styles.append(a["href"])
+                      self.refs.append(a["href"])
 
           parser = Parser()
-          parser.feed((root / "index.html").read_text(encoding="utf-8"))
+          parser.feed((root / "index.html").read_text())
 
-          if not parser.scripts:
-              raise SystemExit("FAIL: No JavaScript entry found")
-          if not parser.styles:
-              raise SystemExit("FAIL: No CSS file found")
+          if not parser.refs:
+              raise SystemExit("FAIL: No production assets found")
 
-          for ref in parser.scripts + parser.styles:
+          for ref in parser.refs:
               parts = urlsplit(ref)
-              if parts.scheme or parts.netloc or not parts.path:
+              if parts.scheme or parts.netloc:
                   continue
 
               path = unquote(parts.path)
@@ -91,23 +105,23 @@ jobs:
 
               print("PASS:", ref)
 
-          print("All JavaScript and CSS checks passed")
+          html = (root / "index.html").read_text()
+          if "/src/main.tsx" in html or "/@vite/client" in html:
+              raise SystemExit("FAIL: Development entry detected")
+
+          print("Production asset validation PASS")
           PY
 
       - name: Prepare GitHub Pages
         uses: actions/configure-pages@v5
 
       - name: Create nojekyll
-        run: touch site/.nojekyll
-
-      - name: Print file hashes
-        run: |
-          find site -type f -exec sha256sum {} \;
+        run: touch app/dist-portal/.nojekyll
 
       - name: Upload Pages Artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: site
+          path: app/dist-portal
 
       - name: Deploy to GitHub Pages
         id: deployment
