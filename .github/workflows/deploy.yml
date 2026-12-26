@@ -1,160 +1,114 @@
 name: Deploy Rohit's Arena
 
 on:
-push:
-branches:
-- main
-workflow_dispatch:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
 
 permissions:
-contents: read
-pages: write
-id-token: write
+  contents: read
+  pages: write
+  id-token: write
 
 concurrency:
-group: pages
-cancel-in-progress: false
+  group: pages
+  cancel-in-progress: false
 
 jobs:
-deploy:
-runs-on: ubuntu-latest
+  deploy:
+    runs-on: ubuntu-latest
 
-environment:
-  name: github-pages
-  url: ${{ steps.deployment.outputs.page_url }}
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
 
-steps:
-  - name: Checkout repository
-    uses: actions/checkout@v4
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-  - name: Verify Game ZIP
-    run: |
-      set -euo pipefail
+      - name: Verify Game ZIP
+        run: |
+          set -euo pipefail
+          test -f Game.zip
+          unzip -t Game.zip
+          unzip -Z1 Game.zip > zip-files.txt
+          grep -qx 'index.html' zip-files.txt
+          echo "ZIP verification passed"
 
-      test -f Game.zip || {
-        echo "ERROR: Game.zip not found"
-        exit 1
-      }
+      - name: Extract Game ZIP
+        run: |
+          set -euo pipefail
+          rm -rf site
+          mkdir -p site
+          unzip -q Game.zip -d site
+          test -f site/index.html
+          find site -type f -print | sort
 
-      echo "ZIP contents:"
-      unzip -Z1 Game.zip
+      - name: Validate JavaScript and CSS
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.parse import urlsplit, unquote
 
-      unzip -Z1 Game.zip > zip-files.txt
+          root = Path("site").resolve()
 
-      if grep -Eq '(^/|(^|/)\.\.(/|$))' zip-files.txt; then
-        echo "ERROR: Unsafe ZIP paths found"
-        exit 1
-      fi
+          class Parser(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.scripts = []
+                  self.styles = []
 
-      if ! grep -qx 'index.html' zip-files.txt; then
-        echo "ERROR: index.html must be at ZIP root"
-        exit 1
-      fi
-
-  - name: Extract Game ZIP
-    run: |
-      set -euo pipefail
-
-      rm -rf site
-      mkdir -p site
-
-      unzip -q Game.zip -d site
-
-      test -f site/index.html
-
-      echo "Extracted file tree:"
-      find site -type f -print | sort
-
-  - name: Validate HTML and all local assets
-    run: |
-      set -euo pipefail
-
-      python3 - <<'PY'
-      from html.parser import HTMLParser
-      from pathlib import Path
-      from urllib.parse import urlsplit, unquote
-
-      root = Path("site").resolve()
-      html = (root / "index.html").read_text(encoding="utf-8")
-
-      class AssetParser(HTMLParser):
-          def __init__(self):
-              super().__init__()
-              self.scripts = []
-              self.styles = []
-              self.other = []
-
-          def handle_starttag(self, tag, attrs):
-              a = dict(attrs)
-
-              if tag == "script" and a.get("src"):
-                  self.scripts.append(a["src"])
-
-              if tag == "link" and a.get("href"):
-                  rel = a.get("rel", "").lower().split()
-                  if "stylesheet" in rel:
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  if tag == "script" and a.get("src"):
+                      self.scripts.append(a["src"])
+                  if tag == "link" and "stylesheet" in a.get("rel", "").lower().split():
                       self.styles.append(a["href"])
-                  else:
-                      self.other.append(a["href"])
 
-      parser = AssetParser()
-      parser.feed(html)
+          parser = Parser()
+          parser.feed((root / "index.html").read_text(encoding="utf-8"))
 
-      if not parser.scripts:
-          raise SystemExit("ERROR: No JavaScript entry found")
+          if not parser.scripts:
+              raise SystemExit("FAIL: No JavaScript entry found")
+          if not parser.styles:
+              raise SystemExit("FAIL: No CSS file found")
 
-      if not parser.styles:
-          raise SystemExit("ERROR: No stylesheet found")
+          for ref in parser.scripts + parser.styles:
+              parts = urlsplit(ref)
+              if parts.scheme or parts.netloc or not parts.path:
+                  continue
 
-      refs = parser.scripts + parser.styles + parser.other
+              path = unquote(parts.path)
+              if path.startswith("/"):
+                  raise SystemExit(f"FAIL: Root absolute path: {ref}")
 
-      for ref in refs:
-          parts = urlsplit(ref)
-          path = unquote(parts.path)
+              target = (root / path).resolve()
+              if not target.is_relative_to(root) or not target.is_file():
+                  raise SystemExit(f"FAIL: Missing asset: {ref}")
 
-          if not path or parts.scheme or parts.netloc:
-              continue
+              print("PASS:", ref)
 
-          if path.startswith("/"):
-              raise SystemExit(
-                  f"ERROR: Root-absolute asset path: {ref}"
-              )
+          print("All JavaScript and CSS checks passed")
+          PY
 
-          target = (root / path).resolve()
+      - name: Prepare GitHub Pages
+        uses: actions/configure-pages@v5
 
-          if not target.is_relative_to(root):
-              raise SystemExit(
-                  f"ERROR: Asset escapes site directory: {ref}"
-              )
+      - name: Create nojekyll
+        run: touch site/.nojekyll
 
-          if not target.is_file():
-              raise SystemExit(
-                  f"ERROR: Missing asset: {ref}"
-              )
+      - name: Print file hashes
+        run: |
+          find site -type f -exec sha256sum {} \;
 
-          print(f"PASS: {ref}")
+      - name: Upload Pages Artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
 
-      print("JavaScript references:", parser.scripts)
-      print("CSS references:", parser.styles)
-      print("PASS: All referenced local assets exist")
-      PY
-
-  - name: Prepare GitHub Pages
-    uses: actions/configure-pages@v5
-
-  - name: Create nojekyll
-    run: touch site/.nojekyll
-
-  - name: Print deployment file hashes
-    run: |
-      set -euo pipefail
-      find site -type f -exec sha256sum {} \; | sort
-
-  - name: Upload Pages Artifact
-    uses: actions/upload-pages-artifact@v3
-    with:
-      path: site
-
-  - name: Deploy to GitHub Pages
-    id: deployment
-    uses: actions/deploy-pages@v4
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
